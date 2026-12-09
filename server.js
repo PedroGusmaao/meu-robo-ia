@@ -82,6 +82,7 @@ app.post('/chat', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
+
 // Rota que vai receber as mensagens vindas da API de WhatsApp
 app.post('/webhook/whatsapp', async (req, res) => {
     try {
@@ -112,17 +113,27 @@ app.post('/webhook/whatsapp', async (req, res) => {
         const respostaIA = await processarIA(telefone, textoMensagem);
         console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
-        // 2. Envio de volta para o cliente via Z-API
-        const urlEnvio = `https://api.z-api.io/instances/${process.env.ZAPI_INSTANCE}/token/${process.env.ZAPI_TOKEN}/send-text`;
+        // 2. Envio de volta para o cliente via Omni Z-API (usando channelId)
+        const channelId = process.env.ZAPI_CHANNEL_ID || '01A258B6655E7A84899231B58F509F65';
+        const token = process.env.ZAPI_TOKEN;
+
+        const urlEnvio = `https://api.z-api.io/channels/${channelId}/messages`;
 
         const envio = await fetch(urlEnvio, {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`,
+                'Client-Token': token
             },
             body: JSON.stringify({
-                phone: telefone,
-                message: respostaIA
+                recipient: {
+                    identifier: telefone
+                },
+                content: {
+                    type: "TEXT",
+                    text: respostaIA
+                }
             })
         });
 
