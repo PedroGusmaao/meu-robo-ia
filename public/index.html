@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Chat de Atendimento</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #e5ddd5;
+            margin: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        .chat-container {
+            width: 380px;
+            height: 520px;
+            background: #fff;
+            border-radius: 12px;
+            display: flex;
+            flex-direction: column;
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.2);
+            overflow: hidden;
+        }
+
+        .chat-header {
+            background: #075e54;
+            color: white;
+            padding: 15px;
+            font-weight: bold;
+        }
+
+        .chat-messages {
+            flex: 1;
+            padding: 15px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .message {
+            max-width: 75%;
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-size: 14px;
+            line-height: 1.4;
+        }
+
+        .user {
+            background: #dcf8c6;
+            align-self: flex-end;
+        }
+
+        .bot {
+            background: #ece5dd;
+            align-self: flex-start;
+        }
+
+        .chat-input-area {
+            display: flex;
+            border-top: 1px solid #ccc;
+        }
+
+        input {
+            flex: 1;
+            border: none;
+            padding: 12px;
+            outline: none;
+            font-size: 14px;
+        }
+
+        button {
+            background: #128c7e;
+            color: white;
+            border: none;
+            padding: 0 18px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+
+        button:hover {
+            background: #075e54;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="chat-container">
+        <div class="chat-header">Atendente Virtual</div>
+        <div class="chat-messages" id="chat">
+            <div class="message bot">Olá! Como posso te ajudar hoje?</div>
+        </div>
+        <form class="chat-input-area" id="chat-form">
+            <input type="text" id="mensagem" placeholder="Digite sua dúvida..." autocomplete="off" required />
+            <button type="submit">Enviar</button>
+        </form>
+    </div>
+
+    <script>
+        // Gera um ID aleatório para esta aba/sessão do cliente
+        const clienteId = 'web_' + Math.random().toString(36).substring(2, 9);
+        const chatMessages = document.getElementById('chat');
+        const chatForm = document.getElementById('chat-form');
+        const inputMensagem = document.getElementById('mensagem');
+
+        function adicionarMensagem(texto, tipo) {
+            const div = document.createElement('div');
+            div.className = `message ${tipo}`;
+            div.textContent = texto;
+            chatMessages.appendChild(div);
+            chatMessages.scrollTop = chatMessages.scrollHeight; // Auto-scroll
+        }
+
+        chatForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const texto = inputMensagem.value.trim();
+            if (!texto) return;
+
+            adicionarMensagem(texto, 'user');
+            inputMensagem.value = '';
+
+            try {
+                const res = await fetch('/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ clienteId, mensagem: texto })
+                });
+                const data = await res.json();
+                adicionarMensagem(data.resposta, 'bot');
+            } catch (err) {
+                adicionarMensagem('Erro ao conectar com o servidor.', 'bot');
+            }
+        });
+    </script>
+</body>
+
+</html>
