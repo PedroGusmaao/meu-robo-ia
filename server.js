@@ -114,10 +114,12 @@ app.post('/webhook/whatsapp', async (req, res) => {
         console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
         // 2. Envio de volta para o cliente via Omni Z-API (usando channelId)
+        // 2. Envio de volta para o cliente via Omni Z-API (send-text)
         const channelId = process.env.ZAPI_CHANNEL_ID || '01A258B6655E7A84899231B58F509F65';
         const token = process.env.ZAPI_TOKEN;
 
-        const urlEnvio = `https://api.z-api.io/channels/${channelId}/messages`;
+        // Rota oficial identificada na documentação: /channels/{channelId}/send-text
+        const urlEnvio = `https://api.z-api.io/channels/${channelId}/send-text`;
 
         const envio = await fetch(urlEnvio, {
             method: 'POST',
@@ -127,19 +129,13 @@ app.post('/webhook/whatsapp', async (req, res) => {
                 'Client-Token': token
             },
             body: JSON.stringify({
-                recipient: {
-                    identifier: telefone
-                },
-                content: {
-                    type: "TEXT",
-                    text: respostaIA
-                }
+                phone: telefone,
+                message: respostaIA
             })
         });
 
         const statusEnvio = await envio.json();
         console.log('✅ Resposta enviada com sucesso:', statusEnvio);
-
         return res.sendStatus(200);
     } catch (erro) {
         console.error('❌ Erro no webhook do WhatsApp:', erro);
