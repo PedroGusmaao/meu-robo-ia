@@ -85,36 +85,53 @@ const PORT = process.env.PORT || 3000;
 // Rota que vai receber as mensagens vindas da API de WhatsApp
 app.post('/webhook/whatsapp', async (req, res) => {
     try {
-        // Padrão de dados das APIs de mercado (ex: Evolution API)
-        const telefone = req.body?.data?.key?.remoteJid || req.body?.phone;
-        const textoMensagem = req.body?.data?.message?.conversation || req.body?.text?.message;
-        const isFromMe = req.body?.data?.key?.fromMe;
+        const corpo = req.body;
 
-        // Se for mensagem enviada por nós mesmos ou áudio/imagem vazia, ignora
+        // Extração compatível com a nova estrutura da Z-API / HubMessage
+        const telefone =
+            corpo?.message?.sender?.identifier ||
+            corpo?.phone;
+
+        const textoMensagem =
+            corpo?.message?.contents?.[0]?.message ||
+            corpo?.text?.message;
+
+        const isFromMe =
+            corpo?.message?.metadata?.from_me ??
+            corpo?.fromMe ??
+            false;
+
+        console.log(`📩 Dados extraídos -> De: ${telefone} | Msg: "${textoMensagem}" | Sou eu?: ${isFromMe}`);
+
+        // Se for mensagem enviada por você mesmo ou não tiver texto, ignora
         if (!telefone || !textoMensagem || isFromMe) {
             return res.sendStatus(200);
         }
 
-        console.log(`[Mensagem recebida do WhatsApp] ${telefone}: ${textoMensagem}`);
-
-        // Usa o próprio número do WhatsApp como ID único da sessão
+        // 1. Chama a IA com a retenção de contexto daquele telefone
         const respostaIA = await processarIA(telefone, textoMensagem);
+        console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
-        console.log(`[Resposta gerada pela IA]: ${respostaIA}`);
+        // 2. Envio de volta para o cliente via Z-API
+        const urlEnvio = `https://api.z-api.io/instances/${process.env.ZAPI_INSTANCE}/token/${process.env.ZAPI_TOKEN}/send-text`;
 
-        /* 
-          AQUI VOCÊ ENVIA DE VOLTA PARA O WHATSAPP:
-          Exemplo se usar Evolution API:
-          await fetch(`https://sua-api.com/message/sendText/sua-instancia`, {
+        const envio = await fetch(urlEnvio, {
             method: 'POST',
-            headers: { 'apikey': 'SUA_CHAVE_API_WHATSAPP', 'Content-Type': 'application/json' },
-            body: JSON.stringify({ number: telefone, text: respostaIA })
-          });
-        */
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                phone: telefone,
+                message: respostaIA
+            })
+        });
+
+        const statusEnvio = await envio.json();
+        console.log('✅ Resposta enviada com sucesso:', statusEnvio);
 
         return res.sendStatus(200);
-    } catch (error) {
-        console.error('Erro no Webhook:', error);
+    } catch (erro) {
+        console.error('❌ Erro no webhook do WhatsApp:', erro);
         return res.sendStatus(500);
     }
 });
