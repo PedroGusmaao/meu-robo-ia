@@ -38,6 +38,23 @@ REGRAS OBRIGATÓRIAS:
 5. Se o cliente quiser agendar, peça: Nome completo e o melhor dia/horário.
 `;
 
+// Função para garantir o 9º dígito em celulares do Brasil
+function formatarNumeroBrasil(numero) {
+    if (!numero) return numero;
+    const limpo = String(numero).replace(/\D/g, '');
+
+    if (limpo.startsWith('55') && limpo.length === 12) {
+        const ddi = limpo.slice(0, 2);
+        const ddd = limpo.slice(2, 4);
+        const resto = limpo.slice(4);
+        const corrigido = `${ddi}${ddd}9${resto}`;
+        console.log(`🔧 Telefone corrigido: de ${limpo} -> ${corrigido}`);
+        return corrigido;
+    }
+
+    return limpo;
+}
+
 async function processarIA(clienteId, mensagemTexto) {
     if (!conversas.has(clienteId)) {
         conversas.set(clienteId, [{ role: 'system', content: SYSTEM_PROMPT }]);
@@ -64,7 +81,7 @@ async function processarIA(clienteId, mensagemTexto) {
     return textoResposta;
 }
 
-// Rota do chat web (front-end)
+// Rota do chat web
 app.post('/chat', async (req, res) => {
     const { clienteId, mensagem } = req.body;
 
@@ -86,8 +103,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
     try {
         const corpo = req.body;
 
-        // Extrai o telefone exato de quem enviou
-        const telefone =
+        const telefoneBruto =
             corpo?.message?.sender?.identifier ||
             corpo?.phone;
 
@@ -100,19 +116,20 @@ app.post('/webhook/whatsapp', async (req, res) => {
             corpo?.fromMe ??
             false;
 
+        // Aplica a normalização do telefone
+        const telefone = formatarNumeroBrasil(telefoneBruto);
+
         console.log(`📩 Mensagem recebida de ${telefone}: "${textoMensagem}"`);
 
-        // Ignora se for mensagem enviada pelo próprio bot ou vazia
         if (!telefone || !textoMensagem || isFromMe) {
             return res.sendStatus(200);
         }
 
-        // 1. Processa a IA com histórico
+        // 1. Processa a IA
         const respostaIA = await processarIA(telefone, textoMensagem);
         console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
         // 2. Disparo via Omni Z-API
-        // ✅ DEPOIS (seguro e sem chaves no código):
         const channelId = process.env.ZAPI_CHANNEL_ID;
         const apiKey = process.env.ZAPI_API_KEY;
 
