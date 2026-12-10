@@ -10,7 +10,7 @@ app.use(express.json());
 app.use(cors());
 app.use(express.static('public'));
 
-// Configuramos o cliente da OpenAI apontando para os servidores da Groq
+// Configuração da Groq (IA)
 const groq = new OpenAI({
     apiKey: process.env.GROQ_API_KEY,
     baseURL: 'https://api.groq.com/openai/v1',
@@ -52,7 +52,6 @@ async function processarIA(clienteId, mensagemTexto) {
         conversas.set(clienteId, [systemMessage, ...ultimasMensagens]);
     }
 
-    // Usamos o modelo ultra-rápido e gratuito da Meta hospedado na Groq
     const resposta = await groq.chat.completions.create({
         model: 'openai/gpt-oss-120b',
         messages: conversas.get(clienteId),
@@ -65,6 +64,7 @@ async function processarIA(clienteId, mensagemTexto) {
     return textoResposta;
 }
 
+// Rota do chat web (front-end)
 app.post('/chat', async (req, res) => {
     const { clienteId, mensagem } = req.body;
 
@@ -81,14 +81,12 @@ app.post('/chat', async (req, res) => {
     }
 });
 
-const PORT = process.env.PORT || 3000;
-
-// Rota que vai receber as mensagens vindas da API de WhatsApp
+// Rota oficial conectada ao Omni Z-API
 app.post('/webhook/whatsapp', async (req, res) => {
     try {
         const corpo = req.body;
 
-        // Extração compatível com a nova estrutura da Z-API / HubMessage
+        // Extrai o telefone exato de quem enviou
         const telefone =
             corpo?.message?.sender?.identifier ||
             corpo?.phone;
@@ -102,40 +100,45 @@ app.post('/webhook/whatsapp', async (req, res) => {
             corpo?.fromMe ??
             false;
 
-        console.log(`📩 Dados extraídos -> De: ${telefone} | Msg: "${textoMensagem}" | Sou eu?: ${isFromMe}`);
+        console.log(`📩 Mensagem recebida de ${telefone}: "${textoMensagem}"`);
 
-        // Se for mensagem enviada por você mesmo ou não tiver texto, ignora
+        // Ignora se for mensagem enviada pelo próprio bot ou vazia
         if (!telefone || !textoMensagem || isFromMe) {
             return res.sendStatus(200);
         }
 
-        // 1. Chama a IA com a retenção de contexto daquele telefone
+        // 1. Processa a IA com histórico
         const respostaIA = await processarIA(telefone, textoMensagem);
         console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
-        // 2. Envio de volta para o cliente via Omni Z-API (usando channelId)
-        // 2. Envio de volta para o cliente via Omni Z-API (send-text)
+        // 2. Disparo via Omni Z-API
         const channelId = process.env.ZAPI_CHANNEL_ID || '01A258B6655E7A84899231B58F509F65';
-        const token = process.env.ZAPI_TOKEN;
+        const apiKey = process.env.ZAPI_API_KEY || 'sk_live_4a92176b0ef44dfc8afee57d9d9b57bc';
 
-        // Rota oficial identificada na documentação: /channels/{channelId}/send-text
-        const urlEnvio = `https://api.z-api.io/channels/${channelId}/send-text`;
+        const urlEnvio = `https://api.omni.z-api.io/v1/channels/${channelId}/messages`;
 
         const envio = await fetch(urlEnvio, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`,
-                'Client-Token': token
+                'Authorization': `Bearer ${apiKey}`
             },
             body: JSON.stringify({
-                phone: telefone,
-                message: respostaIA
+                recipient: {
+                    identifier: telefone
+                },
+                content: {
+                    type: 'TEXT',
+                    body: {
+                        text: respostaIA
+                    }
+                }
             })
         });
 
         const statusEnvio = await envio.json();
-        console.log('✅ Resposta enviada com sucesso:', statusEnvio);
+        console.log('✅ Retorno da API de envio:', statusEnvio);
+
         return res.sendStatus(200);
     } catch (erro) {
         console.error('❌ Erro no webhook do WhatsApp:', erro);
@@ -143,6 +146,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
     }
 });
 
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
     console.log(`🚀 Robô online na porta ${PORT}!`);
 });
