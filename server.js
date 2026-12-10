@@ -112,8 +112,9 @@ app.post('/webhook/whatsapp', async (req, res) => {
         console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
 
         // 2. Disparo via Omni Z-API
-        const channelId = process.env.ZAPI_CHANNEL_ID || '01A258B6655E7A84899231B58F509F65';
-        const apiKey = process.env.ZAPI_API_KEY || 'sk_live_4a92176b0ef44dfc8afee57d9d9b57bc';
+        // ✅ DEPOIS (seguro e sem chaves no código):
+        const channelId = process.env.ZAPI_CHANNEL_ID;
+        const apiKey = process.env.ZAPI_API_KEY;
 
         const urlEnvio = `https://api.omni.z-api.io/v1/channels/${channelId}/messages`;
 
