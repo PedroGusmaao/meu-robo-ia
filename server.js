@@ -10,7 +10,6 @@ app.use(express.json());
 app.use(cors());
 app.use(express.static('public'));
 
-// Configuração da Groq (IA)
 const groq = new OpenAI({
     apiKey: process.env.GROQ_API_KEY,
     baseURL: 'https://api.groq.com/openai/v1',
@@ -26,19 +25,18 @@ REGRAS OBRIGATÓRIAS:
 
 1. Seja sempre cordial, profissional e use emojis com moderação.
 
-2. Responda em no máximo 2 ou 3 frases curtas. Mensagens longas são ignoradas pelos clientes.
+2. Responda em no máximo 2 ou 3 frases curtas.
 
 3. INFORMAÇÕES OFICIAIS:
    - Horário: Segunda a Sexta, das 08h às 18h. Sábados das 08h às 12h. Não abrimos aos domingos.
    - Endereço: Av. Paulista, 1000 - Sala 42.
    - Serviços: Limpeza (R$ 150), Clareamento (R$ 600) e Avaliação Geral (Gratuita).
 
-4. SE NÃO SOUBER A RESPOSTA: Diga que não tem essa informação e peça para aguardar um atendente humano. NUNCA invente preços ou serviços.
+4. SE NÃO SOUBER A RESPOSTA: Diga que não tem essa informação e peça para aguardar um atendente humano.
 
 5. Se o cliente quiser agendar, peça: Nome completo e o melhor dia/horário.
 `;
 
-// Função para garantir o 9º dígito em celulares do Brasil
 function formatarNumeroBrasil(numero) {
     if (!numero) return numero;
     const limpo = String(numero).replace(/\D/g, '');
@@ -81,14 +79,11 @@ async function processarIA(clienteId, mensagemTexto) {
     return textoResposta;
 }
 
-// Rota do chat web
 app.post('/chat', async (req, res) => {
     const { clienteId, mensagem } = req.body;
-
     if (!clienteId || !mensagem) {
         return res.status(400).json({ erro: 'clienteId e mensagem são obrigatórios.' });
     }
-
     try {
         const resposta = await processarIA(clienteId, mensagem);
         return res.json({ resposta });
@@ -98,32 +93,42 @@ app.post('/chat', async (req, res) => {
     }
 });
 
-// Rota oficial conectada ao Omni Z-API
 app.post('/webhook/whatsapp', async (req, res) => {
     try {
         const corpo = req.body;
 
-        const telefoneBruto =
-            corpo?.message?.sender?.identifier ||
-            corpo?.phone;
+        // FILTRO 1: Detecta e barra grupos do WhatsApp imediatamente
+        const isGroup =
+            corpo?.isGroup ||
+            corpo?.message?.chat_lid?.includes('@g.us') ||
+            corpo?.phone?.includes('-');
 
-        const textoMensagem =
-            corpo?.message?.contents?.[0]?.message ||
-            corpo?.text?.message;
+        if (isGroup) {
+            // Descarta mensagens de grupo sem processar nada
+            return res.sendStatus(200);
+        }
 
         const isFromMe =
             corpo?.message?.metadata?.from_me ??
             corpo?.fromMe ??
             false;
 
-        // Aplica a normalização do telefone
-        const telefone = formatarNumeroBrasil(telefoneBruto);
+        const textoMensagem =
+            corpo?.message?.contents?.[0]?.message ||
+            corpo?.text?.message;
 
-        console.log(`📩 Mensagem recebida de ${telefone}: "${textoMensagem}"`);
+        const telefoneBruto =
+            corpo?.message?.sender?.identifier ||
+            corpo?.phone;
 
-        if (!telefone || !textoMensagem || isFromMe) {
+        // FILTRO 2: Se foi enviado por mim, ou não tem texto real (áudio/sticker/status), ignora
+        if (isFromMe || !textoMensagem || !telefoneBruto) {
             return res.sendStatus(200);
         }
+
+        const telefone = formatarNumeroBrasil(telefoneBruto);
+
+        console.log(`📩 Mensagem legítima recebida de ${telefone}: "${textoMensagem}"`);
 
         // 1. Processa a IA
         const respostaIA = await processarIA(telefone, textoMensagem);
