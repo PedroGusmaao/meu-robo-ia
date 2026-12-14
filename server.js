@@ -90,7 +90,14 @@ REGRAS OBRIGATÓRIAS:
 `;
 
 // --- Trava de ativação (igual à versão anterior) -----------------------
-const GATILHOS = ['orcamento do robo', 'quero um robo', 'robo de ia para'];
+const GATILHOS = [
+    'orcamento do robo',
+    'orcamento robo',
+    'quero um orcamento',
+    'quero orcamento',
+    'quero um robo',
+    'robo de ia',
+];
 const PALAVRAS_SAIDA = ['atendente', 'humano', 'parar', 'para de responder'];
 const conversasAtivas = new Map(); // identificador -> quando ativou (ms)
 const VALIDADE_ATIVACAO = 24 * 60 * 60 * 1000;
@@ -99,7 +106,10 @@ function normalizar(texto) {
     return String(texto || '')
         .toLowerCase()
         .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
 }
 
 function deveResponder(identificador, textoMensagem) {
@@ -272,8 +282,15 @@ function jaProcessei(id) {
 }
 
 function extrairTexto(mensagem) {
-    const m = mensagem.message;
+    let m = mensagem.message;
     if (!m) return '';
+    // Mensagens temporárias/visualização única vêm "embrulhadas".
+    m =
+        m.ephemeralMessage?.message ||
+        m.viewOnceMessage?.message ||
+        m.viewOnceMessageV2?.message ||
+        m.deviceSentMessage?.message ||
+        m;
     return (
         m.conversation ||
         m.extendedTextMessage?.text ||
@@ -308,7 +325,7 @@ async function tratarMensagem(mensagem) {
     // FILTRO 4 (o principal): só responde quem veio pelo story.
     const decisao = deveResponder(jid, textoMensagem);
     if (!decisao) {
-        console.log(`🤫 Ignorado (sem gatilho do story) de ${jid}`);
+        console.log(`🤫 Ignorado (sem gatilho do story) de ${jid}: "${textoMensagem}"`);
         return;
     }
 
