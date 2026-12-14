@@ -1,18 +1,56 @@
-// Robô de IA — versão corrigida em 14/12/2026
-// O que mudou em relação ao seu código (só 3 coisas):
-// 1. O campo do texto no envio é `message`, não `text` (era esse o erro).
-// 2. O webhook responde 200 na hora e processa depois. A Z-API Omni
-//    espera resposta em até 5 segundos; se demorar (IA + Render acordando),
-//    ela reenvia o mesmo evento e o robô responderia duplicado.
-// 3. Eventos repetidos e eventos de status (entregue/lido) são ignorados,
-//    e o log agora mostra o status real do envio (200 = aceito).
-// Suas variáveis de ambiente continuam as mesmas:
-// GROQ_API_KEY, ZAPI_CHANNEL_ID e ZAPI_API_KEY.
+// Robô de IA — versão de VENDAS com BAILEYS, preparada em 14/12/2026
+//
+// O que é o Baileys: uma biblioteca gratuita que conecta no seu WhatsApp
+// como um aparelho conectado, igual ao WhatsApp Web. Sem mensalidade de
+// plataforma (era o custo da Z-API Omni). O robô roda dentro deste
+// mesmo arquivo, no seu servidor do Render.
+//
+// A lógica de vendas é EXATAMENTE a mesma da versão anterior:
+// 1. O robô SÓ acorda com o gatilho do story ("Quero um orçamento do
+//    robô de IA" — texto que o link wa.me já manda pronto).
+// 2. Depois do gatilho, a conversa fica ativa por 24h.
+// 3. Ele coleta nome, tipo de negócio e volume de mensagens, nunca
+//    inventa preço, e sai da conversa se a pessoa pedir "atendente".
+// 4. Grupos, mensagens suas e qualquer outra conversa: ele ignora.
+//
+// ---------------------------------------------------------------------
+// VARIÁVEIS DE AMBIENTE (cadastrar no Render, em Settings > Environment)
+// ---------------------------------------------------------------------
+// GROQ_API_KEY   -> a mesma de sempre (a IA).
+// DATABASE_URL   -> endereço do banco Postgres gratuito (Neon ou Supabase)
+//                   onde a sessão do WhatsApp fica salva. É isso que faz
+//                   você NÃO precisar ler o QR Code de novo a cada vez
+//                   que o Render reinicia. Sem ela, a sessão fica numa
+//                   pasta local e se perde no próximo deploy/restart.
+// QR_TOKEN       -> uma senha inventada por você (ex.: uma frase longa
+//                   qualquer). Protege a página do QR Code: quem tiver
+//                   esse link consegue conectar no SEU WhatsApp, então
+//                   nunca compartilhe. Sem QR_TOKEN, a página nem abre.
+//
+// Pacotes novos pra instalar (além dos que você já tem):
+//   npm install @whiskeysockets/baileys@7.2.0 qrcode pg pino
+// (versão do Baileys fixada de propósito: ela muda muito entre versões,
+//  e versões abaixo da 7.0.1 têm falhas de segurança conhecidas.)
+// Precisa de Node 20 ou mais novo (o Render já usa um recente).
+// ---------------------------------------------------------------------
 
 import express from 'express';
 import dotenv from 'dotenv';
 import OpenAI from 'openai';
 import cors from 'cors';
+import makeWASocket, {
+    Browsers,
+    BufferJSON,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    initAuthCreds,
+    makeCacheableSignalKeyStore,
+    proto,
+    useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
+import pg from 'pg';
+import pino from 'pino';
 
 dotenv.config();
 
@@ -29,39 +67,55 @@ const groq = new OpenAI({
 const conversas = new Map();
 
 const SYSTEM_PROMPT = `
-Você é o assistente virtual da clínica "Sorriso Perfeito".
-Seu objetivo é tirar dúvidas e direcionar para o agendamento.
+Você é a demonstração ao vivo do robô de IA do Pedro, que atende clientes
+de empresas no WhatsApp. A pessoa chegou pelo story dele pedindo orçamento.
 
 REGRAS OBRIGATÓRIAS:
 
-1. Seja sempre cordial, profissional e use emojis com moderação.
-
-2. Responda em no máximo 2 ou 3 frases curtas.
-
-3. INFORMAÇÕES OFICIAIS:
-   - Horário: Segunda a Sexta, das 08h às 18h. Sábados das 08h às 12h. Não abrimos aos domingos.
-   - Endereço: Av. Paulista, 1000 - Sala 42.
-   - Serviços: Limpeza (R$ 150), Clareamento (R$ 600) e Avaliação Geral (Gratuita).
-
-4. SE NÃO SOUBER A RESPOSTA: Diga que não tem essa informação e peça para aguardar um atendente humano.
-
-5. Se o cliente quiser agendar, peça: Nome completo e o melhor dia/horário.
+1. Na primeira resposta, apresente-se em uma frase: você é o robô de
+   demonstração do Pedro e é assim que os clientes da empresa da pessoa
+   seriam atendidos, na hora, 24h.
+2. Seja cordial, direto e responda em no máximo 2 ou 3 frases curtas.
+   Emojis com moderação.
+3. Colete, uma pergunta por vez: nome da pessoa, tipo de negócio,
+   quantas mensagens de cliente recebe por dia (mais ou menos) e
+   se perde venda por demora pra responder.
+4. NUNCA invente preço, prazo ou promessa. Se perguntarem o valor,
+   diga que depende do volume de atendimento e que o Pedro passa o
+   orçamento certinho aqui mesmo no WhatsApp.
+5. Quando tiver nome e tipo de negócio, agradeça e diga que o Pedro
+   já foi avisado e volta aqui com o orçamento.
+6. Se a pessoa pedir para falar com humano, diga que o Pedro assume
+   a conversa em seguida.
 `;
 
-function formatarNumeroBrasil(numero) {
-    if (!numero) return numero;
-    const limpo = String(numero).replace(/\D/g, '');
+// --- Trava de ativação (igual à versão anterior) -----------------------
+const GATILHOS = ['orcamento do robo', 'quero um robo', 'robo de ia para'];
+const PALAVRAS_SAIDA = ['atendente', 'humano', 'parar', 'para de responder'];
+const conversasAtivas = new Map(); // identificador -> quando ativou (ms)
+const VALIDADE_ATIVACAO = 24 * 60 * 60 * 1000;
 
-    if (limpo.startsWith('55') && limpo.length === 12) {
-        const ddi = limpo.slice(0, 2);
-        const ddd = limpo.slice(2, 4);
-        const resto = limpo.slice(4);
-        const corrigido = `${ddi}${ddd}9${resto}`;
-        console.log(`🔧 Telefone corrigido: de ${limpo} -> ${corrigido}`);
-        return corrigido;
+function normalizar(texto) {
+    return String(texto || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+}
+
+function deveResponder(identificador, textoMensagem) {
+    const texto = normalizar(textoMensagem);
+    if (PALAVRAS_SAIDA.some((p) => texto.includes(p))) {
+        const estavaAtiva = conversasAtivas.delete(identificador);
+        return estavaAtiva ? 'saida' : false;
     }
-
-    return limpo;
+    if (GATILHOS.some((g) => texto.includes(g))) {
+        conversasAtivas.set(identificador, Date.now());
+        return true;
+    }
+    const ativouEm = conversasAtivas.get(identificador);
+    if (ativouEm && Date.now() - ativouEm <= VALIDADE_ATIVACAO) return true;
+    conversasAtivas.delete(identificador);
+    return false;
 }
 
 async function processarIA(clienteId, mensagemTexto) {
@@ -104,126 +158,306 @@ app.post('/chat', async (req, res) => {
     }
 });
 
-// Guarda os IDs já processados pra não responder duas vezes
-// se a Z-API Omni reenviar o mesmo evento.
-const eventosVistos = new Map(); // id -> quando foi visto (ms)
-const UM_DIA = 24 * 60 * 60 * 1000;
+// Rota simples pra saber se o servidor está acordado (e pro ping
+// automático que impede o Render grátis de dormir).
+app.get('/health', (req, res) => {
+    res.json({ ok: true, whatsapp: estadoConexao });
+});
 
+// =====================================================================
+// SESSÃO DO WHATSAPP SALVA NO BANCO (Postgres gratuito)
+// ---------------------------------------------------------------------
+// No Render grátis o disco é temporário: se a sessão ficasse em arquivo,
+// todo deploy/restart apagaria a conexão e você teria que ler o QR de
+// novo. Salvando no banco, a conexão sobrevive.
+// A tabela é criada sozinha na primeira vez — você não precisa rodar
+// nenhum SQL na mão. (Se um dia quiser ver, é esta:
+//   CREATE TABLE IF NOT EXISTS baileys_auth (
+//     chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+// )
+// =====================================================================
+
+let pool = null;
+
+async function usarSessaoDoBanco() {
+    pool = new pg.Pool({
+        connectionString: process.env.DATABASE_URL,
+        // Neon e Supabase pedem conexão segura (SSL).
+        ssl: { rejectUnauthorized: false },
+    });
+    await pool.query(
+        'CREATE TABLE IF NOT EXISTS baileys_auth (chave TEXT PRIMARY KEY, valor TEXT NOT NULL)'
+    );
+
+    const ler = async (chave) => {
+        const { rows } = await pool.query(
+            'SELECT valor FROM baileys_auth WHERE chave = $1',
+            [chave]
+        );
+        if (!rows[0]) return null;
+        return JSON.parse(rows[0].valor, BufferJSON.reviver);
+    };
+
+    const gravar = async (chave, valor) => {
+        if (valor === null || valor === undefined) {
+            await pool.query('DELETE FROM baileys_auth WHERE chave = $1', [chave]);
+            return;
+        }
+        await pool.query(
+            `INSERT INTO baileys_auth (chave, valor) VALUES ($1, $2)
+             ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor`,
+            [chave, JSON.stringify(valor, BufferJSON.replacer)]
+        );
+    };
+
+    const creds = (await ler('creds')) || initAuthCreds();
+
+    const state = {
+        creds,
+        keys: {
+            get: async (tipo, ids) => {
+                const resultado = {};
+                await Promise.all(ids.map(async (id) => {
+                    let valor = await ler(`${tipo}-${id}`);
+                    if (tipo === 'app-state-sync-key' && valor) {
+                        valor = proto.Message.AppStateSyncKeyData.fromObject(valor);
+                    }
+                    resultado[id] = valor;
+                }));
+                return resultado;
+            },
+            set: async (dados) => {
+                const tarefas = [];
+                for (const tipo of Object.keys(dados)) {
+                    for (const id of Object.keys(dados[tipo])) {
+                        tarefas.push(gravar(`${tipo}-${id}`, dados[tipo][id]));
+                    }
+                }
+                await Promise.all(tarefas);
+            },
+        },
+    };
+
+    const saveCreds = async () => {
+        await gravar('creds', state.creds);
+    };
+
+    const limparSessao = async () => {
+        await pool.query('DELETE FROM baileys_auth');
+    };
+
+    return { state, saveCreds, limparSessao };
+}
+
+// =====================================================================
+// CONEXÃO COM O WHATSAPP (Baileys)
+// =====================================================================
+
+let sock = null;
+let qrAtual = null;          // texto do QR Code aguardando leitura
+let estadoConexao = 'iniciando';
+let tentativasReconexao = 0;
+let conectando = false;
+
+const loggerSilencioso = pino({ level: 'silent' });
+
+// Proteção contra responder a mesma mensagem duas vezes.
+const mensagensVistas = new Set();
 function jaProcessei(id) {
     if (!id) return false;
-    const agora = Date.now();
-    for (const [chave, quando] of eventosVistos) {
-        if (agora - quando <= UM_DIA) break;
-        eventosVistos.delete(chave);
-    }
-    if (eventosVistos.has(id)) return true;
-    eventosVistos.set(id, agora);
+    if (mensagensVistas.has(id)) return true;
+    mensagensVistas.add(id);
+    if (mensagensVistas.size > 1000) mensagensVistas.clear();
     return false;
 }
 
-async function responderNoWhatsApp(telefone, textoMensagem) {
-    // 1. Processa a IA
-    const respostaIA = await processarIA(telefone, textoMensagem);
-    console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
+function extrairTexto(mensagem) {
+    const m = mensagem.message;
+    if (!m) return '';
+    return (
+        m.conversation ||
+        m.extendedTextMessage?.text ||
+        m.imageMessage?.caption ||
+        m.videoMessage?.caption ||
+        ''
+    );
+}
 
-    // 2. Disparo via Omni Z-API
-    const channelId = process.env.ZAPI_CHANNEL_ID;
-    const apiKey = process.env.ZAPI_API_KEY;
+async function responderNoWhatsApp(jid, textoMensagem, textoPronto) {
+    const respostaIA = textoPronto || await processarIA(jid, textoMensagem);
+    console.log(`🤖 IA respondeu para ${jid}: "${respostaIA}"`);
+    await sock.sendMessage(jid, { text: respostaIA });
+    console.log('✅ Resposta enviada no WhatsApp.');
+}
 
-    if (!channelId || !apiKey) {
-        console.error('❌ Faltam ZAPI_CHANNEL_ID ou ZAPI_API_KEY nas variáveis de ambiente do Render.');
+async function tratarMensagem(mensagem) {
+    const jid = mensagem.key?.remoteJid || '';
+
+    // FILTRO 1: só conversa individual. Grupo, status e canal: ignora.
+    if (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@lid')) return;
+
+    // FILTRO 2: mensagem enviada por você mesmo: ignora.
+    if (mensagem.key.fromMe) return;
+
+    const textoMensagem = extrairTexto(mensagem);
+    if (!textoMensagem) return; // áudio, figurinha, etc.
+
+    // FILTRO 3: mesma mensagem chegando duas vezes: ignora a repetida.
+    if (jaProcessei(mensagem.key.id)) return;
+
+    // FILTRO 4 (o principal): só responde quem veio pelo story.
+    const decisao = deveResponder(jid, textoMensagem);
+    if (!decisao) {
+        console.log(`🤫 Ignorado (sem gatilho do story) de ${jid}`);
         return;
     }
 
-    const urlEnvio = `https://api.omni.z-api.io/v1/channels/${channelId}/messages`;
+    console.log(`📩 Mensagem do story recebida de ${jid}: "${textoMensagem}"`);
+    const despedida = decisao === 'saida'
+        ? 'Combinado! O Pedro assume a conversa por aqui. Obrigado pelo interesse! 🙌'
+        : undefined;
+    await responderNoWhatsApp(jid, textoMensagem, despedida);
+}
 
-    const envio = await fetch(urlEnvio, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-            recipient: {
-                identifier: telefone
+async function conectarWhatsApp() {
+    if (conectando) return;
+    conectando = true;
+
+    try {
+        let sessao;
+        if (process.env.DATABASE_URL) {
+            sessao = await usarSessaoDoBanco();
+        } else {
+            console.warn('⚠️ Sem DATABASE_URL: a sessão vai ficar em pasta local e se perde quando o Render reiniciar. Cadastre o banco gratuito pra não precisar ler o QR toda hora.');
+            const local = await useMultiFileAuthState('sessao_whatsapp');
+            sessao = { ...local, limparSessao: async () => { } };
+        }
+
+        let versao;
+        try {
+            ({ version: versao } = await fetchLatestBaileysVersion());
+        } catch {
+            versao = undefined; // usa a versão que vem na biblioteca
+        }
+
+        sock = makeWASocket({
+            version: versao,
+            auth: {
+                creds: sessao.state.creds,
+                keys: makeCacheableSignalKeyStore(sessao.state.keys, loggerSilencioso),
             },
-            content: {
-                type: 'TEXT',
-                body: {
-                    message: respostaIA
+            logger: loggerSilencioso,
+            browser: Browsers.ubuntu('Chrome'),
+            markOnlineOnConnect: false, // não fica "online" o tempo todo
+        });
+
+        sock.ev.on('creds.update', () => {
+            sessao.saveCreds().catch((erro) =>
+                console.error('❌ Erro ao salvar a sessão:', erro.message));
+        });
+
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                qrAtual = qr;
+                estadoConexao = 'aguardando QR Code';
+                console.log('📷 QR Code gerado! Abra a página /qr (com seu token) e leia com o celular: WhatsApp > Aparelhos conectados > Conectar um aparelho.');
+            }
+
+            if (connection === 'open') {
+                qrAtual = null;
+                estadoConexao = 'conectado';
+                tentativasReconexao = 0;
+                console.log('✅ WhatsApp conectado! O robô está pronto pra responder quem vier pelo story.');
+            }
+
+            if (connection === 'close') {
+                estadoConexao = 'desconectado';
+                const codigo = lastDisconnect?.error?.output?.statusCode;
+                conectando = false;
+
+                if (codigo === DisconnectReason.loggedOut) {
+                    // Você desconectou pelo celular (ou o WhatsApp encerrou).
+                    // Apaga a sessão velha e gera um QR novo.
+                    console.log('🔌 Sessão encerrada pelo celular. Limpando e gerando um QR Code novo...');
+                    await sessao.limparSessao().catch(() => { });
+                    setTimeout(conectarWhatsApp, 2000);
+                    return;
+                }
+
+                // Qualquer outra queda: reconecta sozinho, esperando um
+                // pouco mais a cada tentativa (até 30 segundos).
+                tentativasReconexao += 1;
+                const espera = Math.min(2000 * tentativasReconexao, 30000);
+                console.log(`🔄 Conexão caiu (código ${codigo}). Reconectando em ${espera / 1000}s...`);
+                setTimeout(conectarWhatsApp, espera);
+            }
+        });
+
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify') return; // só mensagem nova, não histórico
+            for (const mensagem of messages) {
+                try {
+                    await tratarMensagem(mensagem);
+                } catch (erro) {
+                    console.error('❌ Erro ao tratar mensagem:', erro);
                 }
             }
-        })
-    });
+        });
 
-    const statusEnvio = await envio.json().catch(() => ({}));
-    if (envio.ok) {
-        console.log('✅ Envio aceito pela Z-API:', envio.status, statusEnvio);
-    } else {
-        console.error('❌ Z-API recusou o envio:', envio.status, statusEnvio);
+        conectando = false;
+    } catch (erro) {
+        conectando = false;
+        estadoConexao = 'erro';
+        console.error('❌ Erro ao conectar no WhatsApp:', erro);
+        console.log('🔄 Tentando de novo em 10 segundos...');
+        setTimeout(conectarWhatsApp, 10000);
     }
 }
 
-app.post('/webhook/whatsapp', (req, res) => {
-    const corpo = req.body;
+// =====================================================================
+// PÁGINA DO QR CODE — PROTEGIDA POR SENHA (QR_TOKEN)
+// ---------------------------------------------------------------------
+// ATENÇÃO: quem abrir esta página e ler o QR conecta no SEU WhatsApp.
+// Por isso ela só abre com o token certo no endereço:
+//   https://meu-robo-ia.onrender.com/qr?token=SUA_SENHA
+// Nunca compartilhe esse link. A página se atualiza sozinha a cada
+// 5 segundos, porque o QR Code muda de tempos em tempos.
+// =====================================================================
 
-    // Só mensagem nova interessa. Evento de status (entregue/lido)
-    // não pode disparar a IA de novo.
-    if (corpo?.messageEventType && corpo.messageEventType !== 'NEW_MESSAGE') {
-        return res.sendStatus(200);
+app.get('/qr', async (req, res) => {
+    const tokenEsperado = process.env.QR_TOKEN;
+    if (!tokenEsperado) {
+        return res.status(503).send('QR_TOKEN não cadastrado no Render. Cadastre uma senha sua em Settings > Environment e faça um novo deploy.');
+    }
+    if (req.query.token !== tokenEsperado) {
+        return res.status(401).send('Token errado. Use o link completo com ?token=SUA_SENHA');
     }
 
-    // FILTRO 1: Detecta e barra grupos do WhatsApp imediatamente
-    const isGroup =
-        corpo?.isGroup ||
-        corpo?.message?.chat_lid?.includes('@g.us') ||
-        corpo?.phone?.includes('-');
+    res.set('Cache-Control', 'no-store');
 
-    if (isGroup) {
-        return res.sendStatus(200);
+    if (estadoConexao === 'conectado') {
+        return res.send('<h2 style="font-family:sans-serif">✅ WhatsApp já conectado. Pode fechar esta página.</h2>');
+    }
+    if (!qrAtual) {
+        return res.send(`<meta http-equiv="refresh" content="5"><h2 style="font-family:sans-serif">⏳ Gerando o QR Code... esta página atualiza sozinha.</h2>`);
     }
 
-    const isFromMe =
-        corpo?.message?.metadata?.from_me ??
-        corpo?.fromMe ??
-        false;
-
-    const tipoConteudo = corpo?.message?.contents?.[0]?.type;
-
-    const textoMensagem =
-        corpo?.message?.contents?.[0]?.message ||
-        corpo?.text?.message;
-
-    const telefoneBruto =
-        corpo?.message?.sender?.identifier ||
-        corpo?.phone;
-
-    // FILTRO 2: Se foi enviado por mim, ou não é texto (áudio/sticker/status), ignora
-    if (isFromMe || !textoMensagem || !telefoneBruto || (tipoConteudo && tipoConteudo !== 'TEXT')) {
-        return res.sendStatus(200);
-    }
-
-    // FILTRO 3: Se esse evento já foi processado (reenvio da Z-API), ignora
-    const idEvento = req.get('x-webhook-delivery-id') || corpo?.message?._id;
-    if (jaProcessei(idEvento)) {
-        console.log(`↩️ Evento repetido ignorado: ${idEvento}`);
-        return res.sendStatus(200);
-    }
-
-    const telefone = formatarNumeroBrasil(telefoneBruto);
-    console.log(`📩 Mensagem legítima recebida de ${telefone}: "${textoMensagem}"`);
-
-    // Responde 200 na hora (a Omni espera em até 5s) e processa em seguida.
-    // Se der erro depois, ele aparece no log, sem provocar reenvio do evento.
-    res.sendStatus(200);
-    setImmediate(() => {
-        responderNoWhatsApp(telefone, textoMensagem).catch((erro) => {
-            console.error('❌ Erro ao responder no WhatsApp:', erro);
-        });
-    });
+    const imagem = await QRCode.toDataURL(qrAtual, { width: 360 });
+    return res.send(`
+        <meta http-equiv="refresh" content="20">
+        <div style="font-family:sans-serif;text-align:center">
+            <h2>Leia com o seu celular</h2>
+            <p>WhatsApp &gt; Aparelhos conectados &gt; Conectar um aparelho</p>
+            <img src="${imagem}" alt="QR Code" />
+            <p>O código muda sozinho de tempos em tempos. Se expirar, é só esperar esta página atualizar.</p>
+        </div>
+    `);
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
     console.log(`🚀 Robô online na porta ${PORT}!`);
+    conectarWhatsApp();
 });
