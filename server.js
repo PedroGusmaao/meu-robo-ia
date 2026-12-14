@@ -153,7 +153,7 @@ app.post('/webhook/whatsapp', async (req, res) => {
                 content: {
                     type: 'TEXT',
                     body: {
-                        text: respostaIA
+                        message: respostaIA
                     }
                 }
             })
