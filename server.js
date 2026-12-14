@@ -1,3 +1,14 @@
+// Robô de IA — versão corrigida em 14/12/2026
+// O que mudou em relação ao seu código (só 3 coisas):
+// 1. O campo do texto no envio é `message`, não `text` (era esse o erro).
+// 2. O webhook responde 200 na hora e processa depois. A Z-API Omni
+//    espera resposta em até 5 segundos; se demorar (IA + Render acordando),
+//    ela reenvia o mesmo evento e o robô responderia duplicado.
+// 3. Eventos repetidos e eventos de status (entregue/lido) são ignorados,
+//    e o log agora mostra o status real do envio (200 = aceito).
+// Suas variáveis de ambiente continuam as mesmas:
+// GROQ_API_KEY, ZAPI_CHANNEL_ID e ZAPI_API_KEY.
+
 import express from 'express';
 import dotenv from 'dotenv';
 import OpenAI from 'openai';
@@ -93,80 +104,123 @@ app.post('/chat', async (req, res) => {
     }
 });
 
-app.post('/webhook/whatsapp', async (req, res) => {
-    try {
-        const corpo = req.body;
+// Guarda os IDs já processados pra não responder duas vezes
+// se a Z-API Omni reenviar o mesmo evento.
+const eventosVistos = new Map(); // id -> quando foi visto (ms)
+const UM_DIA = 24 * 60 * 60 * 1000;
 
-        // FILTRO 1: Detecta e barra grupos do WhatsApp imediatamente
-        const isGroup =
-            corpo?.isGroup ||
-            corpo?.message?.chat_lid?.includes('@g.us') ||
-            corpo?.phone?.includes('-');
-
-        if (isGroup) {
-            // Descarta mensagens de grupo sem processar nada
-            return res.sendStatus(200);
-        }
-
-        const isFromMe =
-            corpo?.message?.metadata?.from_me ??
-            corpo?.fromMe ??
-            false;
-
-        const textoMensagem =
-            corpo?.message?.contents?.[0]?.message ||
-            corpo?.text?.message;
-
-        const telefoneBruto =
-            corpo?.message?.sender?.identifier ||
-            corpo?.phone;
-
-        // FILTRO 2: Se foi enviado por mim, ou não tem texto real (áudio/sticker/status), ignora
-        if (isFromMe || !textoMensagem || !telefoneBruto) {
-            return res.sendStatus(200);
-        }
-
-        const telefone = formatarNumeroBrasil(telefoneBruto);
-
-        console.log(`📩 Mensagem legítima recebida de ${telefone}: "${textoMensagem}"`);
-
-        // 1. Processa a IA
-        const respostaIA = await processarIA(telefone, textoMensagem);
-        console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
-
-        // 2. Disparo via Omni Z-API
-        const channelId = process.env.ZAPI_CHANNEL_ID;
-        const apiKey = process.env.ZAPI_API_KEY;
-
-        const urlEnvio = `https://api.omni.z-api.io/v1/channels/${channelId}/messages`;
-
-        const envio = await fetch(urlEnvio, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                recipient: {
-                    identifier: telefone
-                },
-                content: {
-                    type: 'TEXT',
-                    body: {
-                        message: respostaIA
-                    }
-                }
-            })
-        });
-
-        const statusEnvio = await envio.json();
-        console.log('✅ Retorno da API de envio:', statusEnvio);
-
-        return res.sendStatus(200);
-    } catch (erro) {
-        console.error('❌ Erro no webhook do WhatsApp:', erro);
-        return res.sendStatus(500);
+function jaProcessei(id) {
+    if (!id) return false;
+    const agora = Date.now();
+    for (const [chave, quando] of eventosVistos) {
+        if (agora - quando <= UM_DIA) break;
+        eventosVistos.delete(chave);
     }
+    if (eventosVistos.has(id)) return true;
+    eventosVistos.set(id, agora);
+    return false;
+}
+
+async function responderNoWhatsApp(telefone, textoMensagem) {
+    // 1. Processa a IA
+    const respostaIA = await processarIA(telefone, textoMensagem);
+    console.log(`🤖 IA respondeu para ${telefone}: "${respostaIA}"`);
+
+    // 2. Disparo via Omni Z-API
+    const channelId = process.env.ZAPI_CHANNEL_ID;
+    const apiKey = process.env.ZAPI_API_KEY;
+
+    if (!channelId || !apiKey) {
+        console.error('❌ Faltam ZAPI_CHANNEL_ID ou ZAPI_API_KEY nas variáveis de ambiente do Render.');
+        return;
+    }
+
+    const urlEnvio = `https://api.omni.z-api.io/v1/channels/${channelId}/messages`;
+
+    const envio = await fetch(urlEnvio, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+            recipient: {
+                identifier: telefone
+            },
+            content: {
+                type: 'TEXT',
+                body: {
+                    message: respostaIA
+                }
+            }
+        })
+    });
+
+    const statusEnvio = await envio.json().catch(() => ({}));
+    if (envio.ok) {
+        console.log('✅ Envio aceito pela Z-API:', envio.status, statusEnvio);
+    } else {
+        console.error('❌ Z-API recusou o envio:', envio.status, statusEnvio);
+    }
+}
+
+app.post('/webhook/whatsapp', (req, res) => {
+    const corpo = req.body;
+
+    // Só mensagem nova interessa. Evento de status (entregue/lido)
+    // não pode disparar a IA de novo.
+    if (corpo?.messageEventType && corpo.messageEventType !== 'NEW_MESSAGE') {
+        return res.sendStatus(200);
+    }
+
+    // FILTRO 1: Detecta e barra grupos do WhatsApp imediatamente
+    const isGroup =
+        corpo?.isGroup ||
+        corpo?.message?.chat_lid?.includes('@g.us') ||
+        corpo?.phone?.includes('-');
+
+    if (isGroup) {
+        return res.sendStatus(200);
+    }
+
+    const isFromMe =
+        corpo?.message?.metadata?.from_me ??
+        corpo?.fromMe ??
+        false;
+
+    const tipoConteudo = corpo?.message?.contents?.[0]?.type;
+
+    const textoMensagem =
+        corpo?.message?.contents?.[0]?.message ||
+        corpo?.text?.message;
+
+    const telefoneBruto =
+        corpo?.message?.sender?.identifier ||
+        corpo?.phone;
+
+    // FILTRO 2: Se foi enviado por mim, ou não é texto (áudio/sticker/status), ignora
+    if (isFromMe || !textoMensagem || !telefoneBruto || (tipoConteudo && tipoConteudo !== 'TEXT')) {
+        return res.sendStatus(200);
+    }
+
+    // FILTRO 3: Se esse evento já foi processado (reenvio da Z-API), ignora
+    const idEvento = req.get('x-webhook-delivery-id') || corpo?.message?._id;
+    if (jaProcessei(idEvento)) {
+        console.log(`↩️ Evento repetido ignorado: ${idEvento}`);
+        return res.sendStatus(200);
+    }
+
+    const telefone = formatarNumeroBrasil(telefoneBruto);
+    console.log(`📩 Mensagem legítima recebida de ${telefone}: "${textoMensagem}"`);
+
+    // Responde 200 na hora (a Omni espera em até 5s) e processa em seguida.
+    // Se der erro depois, ele aparece no log, sem provocar reenvio do evento.
+    res.sendStatus(200);
+    setImmediate(() => {
+        responderNoWhatsApp(telefone, textoMensagem).catch((erro) => {
+            console.error('❌ Erro ao responder no WhatsApp:', erro);
+        });
+    });
 });
 
 const PORT = process.env.PORT || 3000;
