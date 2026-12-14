@@ -352,7 +352,7 @@ async function tratarMensagem(mensagem) {
     // FILTRO 4 (o principal): só responde quem veio pelo story.
     const decisao = deveResponder(jid, textoMensagem);
     if (!decisao) {
-        console.log(`🤫 Ignorado (sem gatilho do story) de ${jid}: "${textoMensagem}"`);
+        // Silêncio total: conversa pessoal não vai pro log nem pra IA.
         return;
     }
 
