@@ -88,10 +88,14 @@ REGRAS OBRIGATÓRIAS:
 4. NUNCA invente preço, prazo ou promessa. Se perguntarem o valor,
    diga que depende do volume de atendimento e que o Pedro passa o
    orçamento certinho aqui mesmo no WhatsApp.
-5. Quando tiver nome e tipo de negócio, agradeça e diga que o Pedro
-   já foi avisado e volta aqui com o orçamento.
+5. Quando tiver nome, tipo de negócio e volume, encerre UMA única vez:
+   agradeça e diga exatamente que o Pedro já foi avisado e volta aqui
+   com o orçamento. Depois disso a conversa é do Pedro, não sua.
 6. Se a pessoa pedir para falar com humano, diga que o Pedro assume
    a conversa em seguida.
+7. NUNCA repita a mensagem de encerramento. Se a pessoa só confirmar
+   ("ok", "beleza", "obrigado", "aguardando"), não repita o aviso do
+   orçamento.
 `;
 
 // --- Trava de ativação (igual à versão anterior) -----------------------
@@ -305,11 +309,29 @@ function extrairTexto(mensagem) {
     );
 }
 
+// Encerramento: quando o robô avisa que o Pedro volta com o orçamento,
+// a conversa passa a ser do Pedro. Desativa na hora pra não repetir o
+// aviso a cada "ok"/"beleza" da pessoa.
+const FRASES_ENCERRAMENTO = [
+    'ja foi avisado',
+    'volta aqui com o orcamento',
+    'preparar o orcamento',
+    'prepara o orcamento',
+    'mandar o orcamento por aqui',
+];
+
 async function responderNoWhatsApp(jid, textoMensagem, textoPronto) {
     const respostaIA = textoPronto || await processarIA(jid, textoMensagem);
     console.log(`🤖 IA respondeu para ${jid}: "${respostaIA}"`);
     await sock.sendMessage(jid, { text: respostaIA });
     console.log('✅ Resposta enviada no WhatsApp.');
+
+    const respostaNormalizada = normalizar(respostaIA);
+    if (FRASES_ENCERRAMENTO.some((f) => respostaNormalizada.includes(f))) {
+        conversasAtivas.delete(jid);
+        conversas.delete(jid);
+        console.log(`🔕 Conversa encerrada e entregue ao Pedro: ${jid}`);
+    }
 }
 
 async function tratarMensagem(mensagem) {
