@@ -180,7 +180,7 @@ app.post('/chat', async (req, res) => {
 // Rota simples pra saber se o servidor está acordado (e pro ping
 // automático que impede o Render grátis de dormir).
 app.get('/health', (req, res) => {
-    res.json({ ok: true, whatsapp: estadoConexao });
+    res.send('ok');
 });
 
 // =====================================================================
